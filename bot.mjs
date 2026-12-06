@@ -1,11 +1,24 @@
 import { chmod, readFile, rename, writeFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 
 const ENV_FILE = '.env';
 const SUBMISSIONS_FILE = 'submissions.json';
 const UPDATE_OFFSET_FILE = 'update-offset.json';
 const CHAT_SESSIONS_FILE = 'chat-sessions.json';
+const GREETED_FILE = 'greeted-chats.json';
+const TELEGRAM_USERS_FILE = 'telegram-users.json';
 
-class ServiceError extends Error {}
+const TERMINAL_APPROVAL_STATUSES = new Set(['APPROVED', 'REJECTED']);
+const MAX_CREATES_PER_WINDOW = 3;
+const CREATE_WINDOW_MS = 60 * 60 * 1000;
+
+class ServiceError extends Error {
+  constructor(message, { status = null } = {}) {
+    super(message);
+    this.name = 'ServiceError';
+    this.httpStatus = status;
+  }
+}
 
 function sleep(milliseconds) {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -42,9 +55,10 @@ async function readEnvFile() {
   return values;
 }
 
-function buildConfig(values) {
+export function buildConfig(values) {
   const required = [
     'TELEGRAM_BOT_TOKEN',
+    'TELEGRAM_ALLOWED_CHAT_IDS',
     'OPENVIE_API_KEY',
     'OPENVIE_BASE_URL',
     'OPENVIE_APP_KIND',
@@ -65,6 +79,18 @@ function buildConfig(values) {
   if (!Number.isFinite(pollIntervalMs) || pollIntervalMs < 1000) {
     throw new ServiceError('POLL_INTERVAL_MS must be a number of at least 1000.');
   }
+  const allowedChatIds = [...new Set(
+    String(values.TELEGRAM_ALLOWED_CHAT_IDS || '')
+      .split(/[\s,]+/)
+      .map((value) => value.trim())
+      .filter(Boolean),
+  )];
+  if (allowedChatIds.length === 0) {
+    throw new ServiceError('TELEGRAM_ALLOWED_CHAT_IDS must contain at least one chat ID.');
+  }
+  const autoSubmit = !['0', 'false', 'no', 'off'].includes(
+    String(values.OPENVIE_AUTO_SUBMIT ?? 'true').trim().toLowerCase(),
+  );
   return {
     telegramToken: values.TELEGRAM_BOT_TOKEN,
     openVieApiKey: values.OPENVIE_API_KEY,
@@ -72,7 +98,59 @@ function buildConfig(values) {
     appKind: values.OPENVIE_APP_KIND,
     entity: values.OPENVIE_ENTITY,
     pollIntervalMs,
+    allowedChatIds,
+    autoSubmit,
+    phoneField: String(values.OPENVIE_PHONE_FIELD || '').trim(),
+    telegramUserField: String(values.OPENVIE_TELEGRAM_USER_FIELD || '').trim(),
+    telegramUsernameField: String(values.OPENVIE_TELEGRAM_USERNAME_FIELD || '').trim(),
   };
+}
+
+export function isAllowedChat(config, chatId) {
+  return config.allowedChatIds.includes(String(chatId));
+}
+
+export function isPrivateChat(chat) {
+  return chat?.type === 'private';
+}
+
+export function senderIdentity(sender) {
+  return {
+    telegramUserId: sender?.id == null ? null : String(sender.id),
+    telegramUsername: sender?.username || null,
+    telegramFirstName: sender?.first_name || null,
+  };
+}
+
+function normalizeEmployeeName(value) {
+  return String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function findPendingConflict(state, { chatId, employeeName }) {
+  const employeeKey = normalizeEmployeeName(employeeName);
+  return Object.values(state.submissions || {}).find((submission) => {
+    const status = submission?.status || 'PENDING';
+    if (status !== 'PENDING') return false;
+    if (String(submission.chatId) === String(chatId)) return true;
+    return Boolean(employeeKey)
+      && normalizeEmployeeName(submission.employeeName) === employeeKey;
+  }) || null;
+}
+
+export function recentCreateCount(state, chatId, now = Date.now()) {
+  return Object.values(state.submissions || {}).filter((submission) => {
+    if (String(submission?.chatId) !== String(chatId)) return false;
+    const createdAt = Date.parse(submission.createdAt);
+    return Number.isFinite(createdAt) && now - createdAt < CREATE_WINDOW_MS;
+  }).length;
+}
+
+function updateIdempotencyKey(updateId) {
+  return Number.isSafeInteger(updateId) ? `telegram-update-${updateId}` : undefined;
+}
+
+function callbackIdempotencyKey(callbackId) {
+  return callbackId ? `telegram-callback-${callbackId}` : undefined;
 }
 
 async function readJson(fileName, fallback) {
@@ -110,6 +188,22 @@ async function loadChatSessions() {
   return data;
 }
 
+async function loadGreetedChats() {
+  const data = await readJson(GREETED_FILE, {});
+  if (!data || Array.isArray(data) || typeof data !== 'object') {
+    throw new ServiceError('greeted-chats.json must contain an object.');
+  }
+  return data;
+}
+
+async function loadTelegramUsers() {
+  const data = await readJson(TELEGRAM_USERS_FILE, {});
+  if (!data || Array.isArray(data) || typeof data !== 'object') {
+    throw new ServiceError('telegram-users.json must contain an object.');
+  }
+  return data;
+}
+
 async function loadOffset() {
   const data = await readJson(UPDATE_OFFSET_FILE, { offset: 0 });
   return Number.isSafeInteger(data?.offset) && data.offset >= 0 ? data.offset : 0;
@@ -136,8 +230,10 @@ async function openVieRequest(config, method, url, body, extraHeaders = {}) {
         ...extraHeaders,
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(120_000),
     });
-  } catch {
+  } catch (error) {
+    console.error(`OpenVie fetch failed for ${url}: ${error?.cause?.code ?? error?.cause?.message ?? error?.message ?? error}`);
     throw new ServiceError('OpenVie request failed. Check network and OPENVIE_BASE_URL.');
   }
   if (!response.ok) {
@@ -150,7 +246,7 @@ async function openVieRequest(config, method, url, body, extraHeaders = {}) {
     } catch {
       // Preserve the HTTP status when the server did not return a JSON error body.
     }
-    throw new ServiceError(`OpenVie returned HTTP ${response.status}.${detail}`);
+    throw new ServiceError(`OpenVie returned HTTP ${response.status}.${detail}`, { status: response.status });
   }
   try {
     return await response.json();
@@ -166,6 +262,7 @@ async function telegramRequest(config, method, payload) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(method === 'getUpdates' ? 35_000 : 15_000),
     });
   } catch {
     throw new ServiceError('Telegram request failed. Check network and TELEGRAM_BOT_TOKEN.');
@@ -183,6 +280,124 @@ async function telegramRequest(config, method, payload) {
 
 async function sendMessage(config, chatId, text, extra = {}) {
   return telegramRequest(config, 'sendMessage', { chat_id: chatId, text, ...extra });
+}
+
+function greetingText() {
+  return [
+    'Chào bạn 👋 Mình là trợ lý đơn xin nghỉ phép.',
+    'Mình có thể giúp gì cho bạn? Bạn có thể bấm nút bên dưới hoặc nhắn tự nhiên, ví dụ: “Tôi muốn xin nghỉ phép ngày mai”.',
+    'Bạn có thể dùng /phone để chia sẻ số điện thoại khi cần.',
+  ].join('\n\n');
+}
+
+function greetingExtra() {
+  return {
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: 'Tạo đơn xin nghỉ', callback_data: 'openvie:new-leave' }],
+        [{ text: 'Xem trạng thái đơn', callback_data: 'openvie:status' }],
+      ],
+    },
+  };
+}
+
+async function greetIfNeeded(config, state, chatId, { force = false } = {}) {
+  state.greeted ??= {};
+  const key = String(chatId);
+  if (!force && state.greeted[key]) return false;
+  await sendMessage(config, chatId, greetingText(), greetingExtra());
+  state.greeted[key] = new Date().toISOString();
+  await writePrivateJson(GREETED_FILE, state.greeted);
+  return true;
+}
+
+function isGreetingOnly(text) {
+  const normalized = text.trim().toLowerCase().replace(/[!.?,]+$/g, '');
+  return new Set([
+    'hi', 'hello', 'hey', 'alo', 'chào', 'chao', 'xin chào', 'xin chao',
+    'chào bot', 'hello bot',
+  ]).has(normalized);
+}
+
+function normalizePhone(raw) {
+  let value = String(raw || '').trim().replace(/[\s().-]/g, '');
+  if (value.startsWith('00')) value = `+${value.slice(2)}`;
+  return /^\+?\d{8,15}$/.test(value) ? value : null;
+}
+
+function maskPhone(phone) {
+  if (!phone || phone.length <= 6) return phone || '';
+  return `${phone.slice(0, 3)}***${phone.slice(-3)}`;
+}
+
+function phoneKeyboard() {
+  return {
+    reply_markup: {
+      keyboard: [
+        [{ text: 'Chia sẻ số điện thoại', request_contact: true }],
+        [{ text: 'Bỏ qua' }],
+      ],
+      resize_keyboard: true,
+      one_time_keyboard: true,
+    },
+  };
+}
+
+async function saveTelegramPhone(state, chatId, from, phone) {
+  state.users ??= {};
+  const key = String(chatId);
+  const now = new Date().toISOString();
+  state.users[key] = {
+    ...(state.users[key] || {}),
+    chatId: key,
+    telegramUserId: from?.id == null ? null : String(from.id),
+    username: from?.username || null,
+    firstName: from?.first_name || null,
+    phone,
+    phoneSharedAt: now,
+    phonePromptedAt: null,
+    updatedAt: now,
+  };
+  await writePrivateJson(TELEGRAM_USERS_FILE, state.users);
+}
+
+async function requestPhone(config, state, chatId) {
+  state.users ??= {};
+  const key = String(chatId);
+  const existing = state.users[key]?.phone;
+  const text = existing
+    ? `Số điện thoại đang lưu: ${maskPhone(existing)}. Bấm nút bên dưới để cập nhật, hoặc Bỏ qua.`
+    : 'Để tiện liên hệ khi cần, bạn có thể chia sẻ số điện thoại. Bấm nút bên dưới hoặc Bỏ qua.';
+  await sendMessage(config, chatId, text, phoneKeyboard());
+  state.users[key] = {
+    ...(state.users[key] || {}),
+    phonePromptedAt: new Date().toISOString(),
+  };
+  await writePrivateJson(TELEGRAM_USERS_FILE, state.users);
+}
+
+async function handleContact(config, state, message) {
+  const chatId = message?.chat?.id;
+  const contact = message?.contact;
+  if (!chatId || message?.chat?.type !== 'private') return;
+  if (!contact?.phone_number || contact.user_id == null
+      || String(contact.user_id) !== String(message.from?.id)) {
+    await sendMessage(config, chatId, 'Không thể xác minh số điện thoại này. Vui lòng bấm nút chia sẻ số của chính bạn.', {
+      reply_markup: { remove_keyboard: true },
+    });
+    return;
+  }
+  const phone = normalizePhone(contact.phone_number);
+  if (!phone) {
+    await sendMessage(config, chatId, 'Số điện thoại không hợp lệ. Vui lòng thử lại bằng /phone.', {
+      reply_markup: { remove_keyboard: true },
+    });
+    return;
+  }
+  await saveTelegramPhone(state, chatId, message.from, phone);
+  await sendMessage(config, chatId, `Đã lưu số điện thoại ${maskPhone(phone)}.`, {
+    reply_markup: { remove_keyboard: true },
+  });
 }
 
 function splitTelegramText(text) {
@@ -279,14 +494,16 @@ function actionReview(action) {
   ].join('\n');
 }
 
-async function relayOpenVieChat(config, state, chatId, text) {
+async function relayOpenVieChat(config, state, chatId, text, idempotencyKey) {
   const chatSession = await getChatSession(config, state, chatId);
+  const headers = { Accept: 'application/json' };
+  if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
   const answer = await openVieRequest(
     config,
     'POST',
     `${config.openVieBaseUrl}${chatSessionPath(chatSession.sessionId)}/messages`,
     { content: text },
-    { Accept: 'application/json' },
+    headers,
   );
   const action = answer?.action;
   let extra = {};
@@ -296,7 +513,12 @@ async function relayOpenVieChat(config, state, chatId, text) {
     && typeof action.actionId === 'string'
   ) {
     chatSession.pendingActions ??= {};
-    chatSession.pendingActions[action.actionId] = { messageId: answer.id ?? null, createdAt: new Date().toISOString() };
+    chatSession.pendingActions[action.actionId] = {
+      messageId: answer.id ?? null,
+      createdAt: new Date().toISOString(),
+      kind: action.kind || null,
+      employeeName: action.fields?.employee_name ?? null,
+    };
     await saveChatSessions(state);
     extra = {
       reply_markup: {
@@ -317,7 +539,46 @@ async function relayOpenVieChat(config, state, chatId, text) {
   }
 }
 
-async function executeOpenVieAction(config, state, chatId, actionId) {
+export function recordAuditPayload(config, sender) {
+  const payload = {};
+  if (config.telegramUserField && sender?.id != null) {
+    payload[config.telegramUserField] = String(sender.id);
+  }
+  if (config.telegramUsernameField && sender?.username) {
+    payload[config.telegramUsernameField] = sender.username;
+  }
+  return payload;
+}
+
+async function attachRecordFields(config, recordId, payload) {
+  if (!payload || Object.keys(payload).length === 0) return false;
+  await openVieRequest(
+    config,
+    'PATCH',
+    apiPath(config, recordId),
+    { payload },
+    { Accept: 'application/json' },
+  );
+  return true;
+}
+
+async function submitCreatedRecord(config, recordId) {
+  try {
+    return await openVieRequest(
+      config,
+      'POST',
+      `${apiPath(config, recordId)}/submit`,
+      undefined,
+      { Accept: 'application/json' },
+    );
+  } catch (error) {
+    // A hook may already have submitted the record; that is not a failure.
+    if (error?.httpStatus === 409) return null;
+    throw error;
+  }
+}
+
+async function executeOpenVieAction(config, state, chatId, actionId, sender) {
   const chatSession = state.chatSessions[String(chatId)];
   const pending = chatSession?.pendingActions?.[actionId];
   if (!pending) {
@@ -327,6 +588,17 @@ async function executeOpenVieAction(config, state, chatId, actionId) {
   if (pending.executing) {
     await sendMessage(config, chatId, 'Yêu cầu đang được gửi tới OpenVie.');
     return;
+  }
+  if (pending.kind === 'bizapp.record.create') {
+    const conflict = findPendingConflict(state, { chatId, employeeName: pending.employeeName });
+    if (conflict) {
+      await sendMessage(config, chatId, 'Bạn đang có một đơn chờ duyệt. Hãy đợi kết quả trước khi tạo đơn mới.');
+      return;
+    }
+    if (recentCreateCount(state, chatId) >= MAX_CREATES_PER_WINDOW) {
+      await sendMessage(config, chatId, 'Bạn đã tạo quá nhiều đơn trong một giờ. Vui lòng thử lại sau.');
+      return;
+    }
   }
   pending.executing = true;
   await saveChatSessions(state);
@@ -349,17 +621,50 @@ async function executeOpenVieAction(config, state, chatId, actionId) {
   await saveChatSessions(state);
   await deleteTelegramMessages(config, chatId, pending.telegramMessageIds);
   const recordId = recordIdFromAction(result);
+  const actionFields = result?.action?.fields;
+  const employeeName = pending.employeeName || actionFields?.employee_name || null;
+  let metadataNote = '';
+  let submitNote = '';
   if (recordId) {
     state.submissions[recordId] = {
+      ...senderIdentity(sender),
       chatId,
+      employeeName,
       processId: null,
       createdAt: new Date().toISOString(),
       status: 'PENDING',
       notifiedStatus: null,
     };
     await writePrivateJson(SUBMISSIONS_FILE, state.submissions);
+
+    const actionKind = result?.action?.kind;
+    if (actionKind === 'bizapp.record.create') {
+      const metadataPayload = recordAuditPayload(config, sender);
+      const phone = state.users?.[String(chatId)]?.phone;
+      if (phone && config.phoneField) {
+        metadataPayload[config.phoneField] = phone;
+      }
+      if (Object.keys(metadataPayload).length > 0) {
+        try {
+          await attachRecordFields(config, recordId, metadataPayload);
+        } catch (error) {
+          metadataNote = `Chưa lưu được thông tin bổ sung vào đơn: ${errorLabel(error)}`;
+        }
+      }
+      if (config.autoSubmit) {
+        try {
+          await submitCreatedRecord(config, recordId);
+          submitNote = 'Đơn đã được gửi duyệt.';
+        } catch (error) {
+          submitNote = `Đã tạo đơn nhưng chưa gửi duyệt: ${errorLabel(error)}`;
+        }
+      }
+    }
   }
-  await sendLongMessage(config, chatId, result?.content || 'Đã gửi yêu cầu tới OpenVie.');
+  const confirmation = [result?.content || 'Đã gửi yêu cầu tới OpenVie.', metadataNote, submitNote]
+    .filter(Boolean)
+    .join('\n\n');
+  await sendLongMessage(config, chatId, confirmation);
 }
 
 async function reviseOpenVieAction(config, state, chatId, actionId) {
@@ -417,13 +722,49 @@ async function sendLeaveStatuses(config, state, chatId) {
   await sendMessage(config, chatId, lines.join('\n'));
 }
 
-async function handleMessage(config, state, message) {
+async function handleMessage(config, state, message, updateId) {
   const chatId = message?.chat?.id;
-  if (!chatId || typeof message.text !== 'string') return;
+  if (!chatId || message?.from?.is_bot) return;
+  if (!isPrivateChat(message.chat)) return;
+  if (!isAllowedChat(config, chatId)) {
+    if (message.chat?.type === 'private') {
+      await sendMessage(config, chatId, 'Bot này chỉ dành cho nhân viên đã được đăng ký.');
+    }
+    return;
+  }
+  if (message.contact) {
+    await handleContact(config, state, message);
+    return;
+  }
+  if (typeof message.text !== 'string') {
+    await sendMessage(config, chatId, 'Hiện bot chỉ nhận tin nhắn văn bản. Vui lòng nhập nội dung đơn nghỉ.');
+    return;
+  }
   const text = message.text.trim();
   const command = text.startsWith('/') ? text.split(/\s+/, 1)[0].split('@', 1)[0] : null;
   if (command === '/start') {
-    await sendMessage(config, chatId, 'Chào bạn! Hãy nhắn tự nhiên như trên OpenVie, ví dụ: “Tôi muốn xin nghỉ”. Tôi sẽ chuyển hội thoại đến OpenVie và gửi lại câu trả lời tại đây. Dùng /cancel để hủy nội dung đang soạn hoặc /status để xem trạng thái đơn.');
+    await greetIfNeeded(config, state, chatId, { force: true });
+    if (!state.users?.[String(chatId)]?.phone) await requestPhone(config, state, chatId);
+    return;
+  }
+  const greeted = await greetIfNeeded(config, state, chatId);
+  if (!command && greeted && isGreetingOnly(text)) {
+    if (!state.users?.[String(chatId)]?.phone) await requestPhone(config, state, chatId);
+    return;
+  }
+  if (command === '/phone') {
+    await requestPhone(config, state, chatId);
+    return;
+  }
+  const phonePromptActive = Boolean(state.users?.[String(chatId)]?.phonePromptedAt);
+  if (command === '/skip' || (!command && phonePromptActive && /^(bỏ qua|bo qua|skip)$/i.test(text))) {
+    if (state.users?.[String(chatId)]) {
+      state.users[String(chatId)].phonePromptedAt = null;
+      await writePrivateJson(TELEGRAM_USERS_FILE, state.users);
+    }
+    await sendMessage(config, chatId, 'Đã bỏ qua. Bạn có thể chia sẻ số điện thoại sau bằng /phone.', {
+      reply_markup: { remove_keyboard: true },
+    });
     return;
   }
   if (command === '/cancel') {
@@ -433,7 +774,7 @@ async function handleMessage(config, state, message) {
     return;
   }
   if (command === '/leave') {
-    await relayOpenVieChat(config, state, chatId, 'Tôi muốn xin nghỉ');
+    await relayOpenVieChat(config, state, chatId, 'Tôi muốn xin nghỉ phép', updateIdempotencyKey(updateId));
     return;
   }
   if (command === '/status') {
@@ -444,16 +785,40 @@ async function handleMessage(config, state, message) {
     await sendMessage(config, chatId, 'Lệnh không hỗ trợ. Hãy nhắn nội dung bình thường, dùng /leave để bắt đầu, /status để xem trạng thái, hoặc /cancel để hủy nội dung đang soạn.');
     return;
   }
-  await relayOpenVieChat(config, state, chatId, text);
+  await relayOpenVieChat(config, state, chatId, text, updateIdempotencyKey(updateId));
 }
 
 async function handleCallback(config, state, callback) {
   const chatId = callback?.message?.chat?.id;
   const data = callback?.data;
   if (!callback?.id || !chatId || typeof data !== 'string') return;
+  if (!isPrivateChat(callback?.message?.chat)) {
+    await telegramRequest(config, 'answerCallbackQuery', {
+      callback_query_id: callback.id,
+      text: 'Bot chỉ hỗ trợ chat riêng.',
+      show_alert: true,
+    }).catch(() => {});
+    return;
+  }
+  if (!isAllowedChat(config, chatId)) {
+    await telegramRequest(config, 'answerCallbackQuery', {
+      callback_query_id: callback.id,
+      text: 'Bot này chỉ dành cho nhân viên đã được đăng ký.',
+      show_alert: true,
+    }).catch(() => {});
+    return;
+  }
   await telegramRequest(config, 'answerCallbackQuery', { callback_query_id: callback.id }).catch(() => {});
+  if (data === 'openvie:new-leave') {
+    await relayOpenVieChat(config, state, chatId, 'Tôi muốn xin nghỉ phép', callbackIdempotencyKey(callback.id));
+    return;
+  }
+  if (data === 'openvie:status') {
+    await sendLeaveStatuses(config, state, chatId);
+    return;
+  }
   if (data.startsWith('openvie:execute:')) {
-    await executeOpenVieAction(config, state, chatId, data.slice('openvie:execute:'.length));
+    await executeOpenVieAction(config, state, chatId, data.slice('openvie:execute:'.length), callback.from);
     return;
   }
   if (data.startsWith('openvie:edit:')) {
@@ -464,21 +829,30 @@ async function handleCallback(config, state, callback) {
 }
 
 async function pollSubmissionStatuses(config, state) {
+  let changed = false;
   for (const [recordId, submission] of Object.entries(state.submissions)) {
     if (!submission?.chatId) continue;
+    if (TERMINAL_APPROVAL_STATUSES.has(submission.status)
+        && submission.notifiedStatus === submission.status) {
+      continue;
+    }
     try {
       const record = await openVieRequest(config, 'GET', apiPath(config, recordId));
       const status = approvalStatus(record);
-      submission.status = status;
-      if (['APPROVED', 'REJECTED'].includes(status) && submission.notifiedStatus !== status) {
+      if (submission.status !== status) {
+        submission.status = status;
+        changed = true;
+      }
+      if (TERMINAL_APPROVAL_STATUSES.has(status) && submission.notifiedStatus !== status) {
         await sendMessage(config, submission.chatId, `Đơn #${recordId.slice(0, 8)}: ${approvalStatusLabel(status)}.`);
         submission.notifiedStatus = status;
+        changed = true;
       }
-      await writePrivateJson(SUBMISSIONS_FILE, state.submissions);
     } catch (error) {
       console.error(`Status poll for one submission failed: ${errorLabel(error)}`);
     }
   }
+  if (changed) await writePrivateJson(SUBMISSIONS_FILE, state.submissions);
 }
 
 async function runTelegramLoop(config, state) {
@@ -491,10 +865,14 @@ async function runTelegramLoop(config, state) {
       });
       for (const update of updates) {
         try {
-          if (update.message) await handleMessage(config, state, update.message);
+          if (update.message) await handleMessage(config, state, update.message, update.update_id);
           if (update.callback_query) await handleCallback(config, state, update.callback_query);
         } catch (error) {
           console.error(`Telegram update failed: ${errorLabel(error)}`);
+          const chatId = update.message?.chat?.id ?? update.callback_query?.message?.chat?.id;
+          if (chatId) {
+            await sendMessage(config, chatId, 'Không kết nối được OpenVie. Vui lòng thử lại sau ít phút.').catch(() => {});
+          }
         } finally {
           // A malformed or failed update must not stop every later update from arriving.
           state.offset = update.update_id + 1;
@@ -529,13 +907,17 @@ async function main() {
   const state = {
     submissions: await loadSubmissions(),
     chatSessions: await loadChatSessions(),
+    greeted: await loadGreetedChats(),
+    users: await loadTelegramUsers(),
     offset: await loadOffset(),
   };
-  console.info('OpenVie Leave Relay started.');
+  console.info(`OpenVie Leave Relay started for ${config.appKind}/${config.entity} at ${config.openVieBaseUrl}.`);
   await Promise.all([runTelegramLoop(config, state), runStatusLoop(config, state)]);
 }
 
-main().catch((error) => {
-  console.error(`Bot could not start: ${errorLabel(error)}`);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error) => {
+    console.error(`Bot could not start: ${errorLabel(error)}`);
+    process.exitCode = 1;
+  });
+}

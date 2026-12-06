@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node bot.mjs",
-    "check": "node --check bot.mjs"
+    "check": "node --check bot.mjs",
+    "test": "node --test"
   },
   "license": "MIT"
 }

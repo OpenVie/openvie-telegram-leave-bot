@@ -8,4 +8,7 @@
 /node_modules/
 /npm-debug.log*
 .DS_Store
-
+/greeted-chats.json
+/greeted-chats.json.tmp
+/telegram-users.json
+/telegram-users.json.tmp
